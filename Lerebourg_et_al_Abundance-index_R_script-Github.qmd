@@ -1,0 +1,1539 @@
+---
+title: "Figures and tables for Lereboug et al. : Abundance trends of French tropical tuna purse seine fisheries bycatch species in the Eastern Atlantic Ocean"
+author: "Clara Lerebourg (IRD; ORCID: 0000-0003-0589-8932)"
+date: "2026"
+format: 
+  html:
+    keep-md: true
+    fig-width: 8
+    fig-height: 8
+    fig-dpi: 300
+execute:
+  echo: false
+  message: false
+abstract: |
+  This study develops standardized bycatch indices for marine species using observer data and effort-corrected catch data. We employ delta GAMMs to account for spatial, temporal, and environmental covariates, providing robust estimates of bycatch trends. The approach is demonstrated for Silky shark (*Carcharhinus falciformis*) in the Atlantic Ocean, but is generalizable to other species.
+---
+
+## Set up
+
+```{r}
+#| label: setup
+
+library(gridExtra)
+library(tidyverse)
+library(knitrdata)
+library(lubridate)
+library(openxlsx)
+
+library(DBI)
+library(RPostgres)
+
+library(mgcv)
+library(mgcViz)
+
+library(ggplot2)
+library(cowplot)
+
+library(sf,quietly=TRUE)
+
+library(tmap)
+data("World")
+
+library(foreach)
+
+# parameters
+ocean = as.integer(x = 1)
+start_date = '2014-01-01'
+end_date = '2022-12-31'
+nsims = 3e2
+use_yr_mods = TRUE # Use the models with year in them
+
+not = function(.) !.
+ff = function(.) format(.,big.mark=",")
+
+
+knit.latex = !is.null(knitr::opts_knit$get("rmarkdown.pandoc.to")) &&
+  knitr::opts_knit$get("rmarkdown.pandoc.to") == "latex"
+if (knit.latex) {
+  mykable = function(...) kableExtra::kbl(...)
+} else {
+  mykable = function(...) knitr::kable(...)
+}
+
+# parameters
+world_boundaries <- rnaturalearth::ne_countries(returnclass = "sf",
+                                                scale       = "medium")
+if (ocean == 1) {
+  ocean_xlim <- c(-40, 15)
+  ocean_ylim <- c(-25, 25)
+  ocean_xlim_short <- c(-13, 15)
+  ocean_ylim_short <- c(-20, 8)
+  ocean_xintercept <- c(-30, -20, -10, 0, 10)
+  ocean_yintercept <- c(-20, -10, 0, 10, 20)
+} else if (ocean == 2) {
+  ocean_xlim <- c(30, 90)
+  ocean_ylim <- c(-30, 20)
+  ocean_xintercept <- c(40, 50, 60, 70, 80)
+  ocean_yintercept <- c(10, 0, -10, -20)
+}
+```
+
+# I. All the functions
+### 1. cwp_type_to_scales
+
+```{r}
+#| label: cwp_type_to_scales
+
+cwp_type_to_scales <- function(type) {
+  type <- as.character(type)
+
+  ll <- data.frame(
+    "5" = c(1, 1), "11" = c(1, 1),
+    "6" = c(5, 5), "55" = c(5, 5),
+    "1" = c(10, 5), "105" = c(10, 5),
+    "7" = c(10, 10), "1010" = c(10, 10),
+    "2" = c(20, 10), "2010" = c(20, 10),
+    "8" = c(20, 20), "2020" = c(20, 20),
+    "9" = c(30, 30), "3030" = c(30, 30),
+    check.names = FALSE
+  )
+  ll <- as.data.frame(t(ll))
+  names(ll) <- c("lonscale", "latscale")
+
+  I <- type %in% row.names(ll)
+  if (!all(I)) {
+    stop("Unknown CWP type: ", type[!I][1])
+  }
+
+  return(ll[type, , drop = FALSE])
+}
+```
+
+### 2. cwp_code_to_geom
+
+```{r}
+#| label: cwp_code_to_geom
+
+cwp_code_to_geom <- function(cwp,
+                             type = NULL,
+                             centroid = TRUE) {
+  cwp <- as.character(cwp)
+  if (is.null(type)) {
+    if (!all(nchar(cwp) == 7)) {
+      stop("Poorly formed cwp or type. Possibly cwp missing type.")
+    }
+    type <- as.numeric(substr(cwp, 1, 1))
+    cwp <- substr(cwp, 2, 1000)
+  } else {
+    if (!all(nchar(cwp) == 6)) {
+      stop("Poorly formed cwp or type. Possibly cwp including type.")
+    }
+  }
+  scales <- cwp_type_to_scales(type)
+  quad <- as.integer(substr(cwp, 1, 1))
+  signs <- rbind(c(1, 1), c(1, -1), c(-1, -1), c(-1, 1))
+  signs <- signs[quad, , drop = FALSE]
+  lat0 <- as.integer(substr(cwp, 2, 3))
+  lon0 <- as.integer(substr(cwp, 4, 6))
+  lon <- signs[, 1] * lon0
+  lat <- signs[, 2] * lat0
+  if (centroid) {
+    ln <- signs[, 1] * (lon0 + 0.5 * scales[, 1])
+    lt <- signs[, 2] * (lat0 + 0.5 * scales[, 2])
+    # This seems like a hard way to make points
+    pt <- sapply(
+      seq_along(ln),
+      function(i) {
+        sf::st_point(c(ln[i], lt[i]))
+      }, simplify = FALSE
+    )
+    pt <- sf::st_sfc(pt, crs = 4326)
+  } else {
+    ln <- signs[, 1] * (lon0 + scales[, 1])
+    lt <- signs[, 2] * (lat0 + scales[, 2])
+
+    # This seems like a hard way to make polygons
+    pt <- sapply(
+      seq_along(ln),
+      function(i) {
+        x <- cbind(
+          c(lon[i], ln[i], ln[i], lon[i], lon[i]),
+          c(lat[i], lat[i], lt[i], lt[i], lat[i])
+        )
+        sf::st_polygon(list(x))
+      }, simplify = FALSE
+    )
+    pt <- sf::st_sfc(pt, crs = 4326)
+  }
+  return(pt)
+}
+```
+
+### 3. pi_sims_gam
+
+```{r}
+#| label: pi_sims_gam 
+
+# Function that will compute a prediction interval for an arbitrary GAM
+pi_sims_gam = function(model,newdata,n=1e4,alpha=0.05,
+                       probs=c(alpha/2,1-alpha/2),return.sims=FALSE) {
+  family = sub("[(].*[)]$","",model$family$family)
+  invlink = model$family$linkinv
+  
+  # Model family must be known to this function so as to be able
+  # to identify how to draw values 
+  # from the distribution family, simulated means and other parameters contained
+  # in the model (e.g., the scale parameter). 
+
+  # Get simulated coefficients
+  beta <- coef(model) # coefficients
+  V <- vcov(model) # covariance of coefficients
+  Cv <- chol(V) # Cholevsky factorisation of covarianc
+
+  nus <- rnorm(n * length(beta)) # Unit normally distributed values
+  beta_sims <- beta + t(Cv) %*% matrix(nus, nrow = length(beta), ncol = n) # Simulated coefficients
+
+  # Get predictions in linear space
+  lpmat <- predict(model, newdata = newdata, type = "lpmatrix")
+  linpred_sims <- lpmat %*% beta_sims
+  
+  # Simulated responses after applying inverse link function
+  val_sims <- invlink(linpred_sims)
+  
+  # Simulated predictions drawn from distribution
+  y_sims = switch(family,
+                  binomial=rbinom(n = prod(dim(val_sims)), size = 1,
+                                  prob = val_sims),
+                  gaussian=rnorm(n = prod(dim(val_sims)), mean = val_sims, 
+                                 sd = sqrt(summary(model)$scale)),
+                  poisson=rpois(n = prod(dim(val_sims)), lambda = val_sims),
+                  "negative binomial"=,
+                  nb=rnbinom(n = prod(dim(val_sims)), mu = val_sims,
+                             size=model$family$getTheta(TRUE)),
+                  "Tweedie"=,
+                  tw=mgcv::rTweedie(mu = val_sims,
+                                    p = model$family$getTheta(TRUE),
+                                    phi = summary(model)$scale),
+                  stop("Uknown model family: ",family)) %>% 
+    matrix(ncol=ncol(val_sims),nrow=nrow(val_sims))
+  
+  qq = apply(y_sims,1,quantile,probs=probs) %>% t() %>% as.data.frame()
+  
+  if (return.sims) {
+    res = list(quantiles=qq,sims=y_sims)
+  } else {
+    res = qq
+  }
+  
+  return(res)
+}
+```
+
+# II. Load ecd/obs data and prepare for models
+
+```{r}
+#| label: load_data
+#| echo: true
+
+data <- readRDS("E:/git/reduce/data/ecd_wide_obs_fr_catch_sets_data.RDS")
+data <- data %>%
+  dplyr::mutate("year" = lubridate::year(x = d_act),
+                "cwp11_geom" = reduce::cwp_code_to_geom(data$cwp11,
+                                                        type = 11,
+                                                        centroid = FALSE),
+                "cwp55_geom" = reduce::cwp_code_to_geom(data$cwp55,
+                                                        type = 55,
+                                                        centroid = FALSE))
+data <- as.data.frame(data)
+
+if (ocean == 1) {
+  obs_clean <- data %>%
+    dplyr::filter(ocean == "Atlantic", 
+                  !is.na(obs_set_id), # Only sets with observer data
+                  nombre_de_calees_pos > 0, # Only non-null sets
+                  obs_school_type_code == code_assoc_groupe
+                  ) # Limit to sets for which observers and logbook recorded the same school type
+} else if (ocean == 2) {
+  obs_clean = data %>%
+    dplyr::filter(ocean == "Indian", 
+                  !is.na(obs_set_id),
+                  nombre_de_calees_pos > 0,
+                  obs_school_type_code == code_assoc_groupe) 
+}
+
+obs_fob <- obs_clean %>%
+  filter(code_assoc_groupe == 1) 
+
+# Data clean from OBS FOB ----
+data_clean_prep <- obs_fob %>%
+  dplyr::mutate(vessel_id = numbat)   %>%
+  select(c(obs_set_id,
+           the_geom,
+           heures_peche_standard,
+           mois_de_peche,
+           annee_de_peche,
+           cwp11_geom,
+           sunrise,
+           sunset,
+           obs_ts,
+           vessel_capacity,
+           vessel_id,
+           obs_school_type,
+           dist_ecd_obs_km,
+           code_assoc_groupe,
+           capture_total_target_tunas_corrigee,
+           cwp11,
+           nombre_de_calees_pos,
+           # Billfishes
+           num_BUM,
+           num_SAI,
+           # Other bony fishes
+           num_ALN,
+           num_ALM,
+           num_CNT,
+           num_CFW, ##
+           num_DIY,
+           num_DOL,
+           num_LOB,
+           num_RRU,
+           num_RUB,
+           num_TRG,
+           num_USE,
+           num_WAH,
+           num_YTL,
+           # Rays
+           num_RMM,
+           num_RMT,
+           # Sharks
+           num_FAL,
+           num_SPL,
+           num_SPZ,
+           # Turtles
+           num_LKV
+  ))  
+
+
+# Add longitude and latitude
+data_clean_prep <- data_clean_prep %>%
+  mutate(longitude = st_coordinates(the_geom)[,1],
+         latitude = st_coordinates(the_geom)[,2]) %>%
+  st_drop_geometry() # drop geometry only after extracting coordinates
+
+# Replace NA values with 0 in numeric columns only
+data_clean_prep <- data_clean_prep %>%
+  mutate(across(where(is.numeric), 
+                ~replace_na(., 0)))
+
+# DATA CLEAN WITH SPECIES NAMES ----
+data_clean <- data_clean_prep
+data_clean$Billfishes <- data_clean$num_BUM + data_clean$num_SAI
+data_clean$Leatherjacket_filefishes <- data_clean$num_ALM + data_clean$num_ALN
+data_clean$Whitespotted_filefishes <- data_clean$num_JKY
+data_clean$Cottonmouth_jack <- data_clean$num_USE
+data_clean$Rough_triggerfish <- data_clean$num_CNT
+data_clean$Dolphinfishes <- data_clean$num_DOL + data_clean$num_CFW
+data_clean$Great_barracuda <- data_clean$num_GBA
+data_clean$Tripletail <- data_clean$num_LOB
+data_clean$Rainbow_runner <- data_clean$num_RRU
+data_clean$Blue_runner <- data_clean$num_RUB
+data_clean$Grey_triggerfish <- data_clean$num_TRG
+data_clean$Wahoo <- data_clean$num_WAH
+data_clean$Longfin_yellowtail <- data_clean$num_YTL
+data_clean$Devil_ray <- data_clean$num_RMM + data_clean$num_RMT
+data_clean$Silky_shark <- data_clean$num_FAL
+data_clean$Scalloped_hammerhead <-  data_clean$num_SPL
+data_clean$Smooth_hammerhead <- data_clean$num_SPZ
+data_clean$Olive_ridley_turtle <- data_clean$num_LKV
+
+data_clean <- data_clean %>%
+  select(-(starts_with("num_")))
+
+data_clean <- data_clean %>%
+  mutate(hours_since_sunrise = difftime(obs_ts, sunrise, units = "hours"),
+         mins_since_sunrise = difftime(obs_ts, sunrise, units = "mins"),
+         hours_since_sunrise = round(as.numeric(hours_since_sunrise), digits = 0),
+         quarter_since_sunrise = floor(as.numeric(mins_since_sunrise / 15)),
+         obs_ts = as.POSIXct(obs_ts, format = "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+         sunrise = as.POSIXct(sunrise, format = "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+         sunset = as.POSIXct(sunset, format = "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+         obs_dn = ifelse(obs_ts >= sunrise & obs_ts <= sunset, "jour", "nuit")) %>%
+  mutate(longitude = st_coordinates(the_geom)[,1],
+         latitude = st_coordinates(the_geom)[,2]) %>%
+  st_drop_geometry() 
+
+# filter of sets with zero catch of tropical tunas (123)
+sum(data_clean$capture_total_target_tunas_corrigee == 0, na.rm = TRUE)
+data_clean <- subset(data_clean, capture_total_target_tunas_corrigee != 0)
+
+# Creation de la colonne FOLLOW : Categorical Bolean, TRUE si peché sur FOB
+data_clean <- data_clean %>%
+  mutate(follow = ifelse(code_assoc_groupe == 1, TRUE, FALSE))
+
+# Add new columns
+data_clean$catch <- data_clean$capture_total_target_tunas_corrigee
+data_clean$year <- data_clean$annee_de_peche
+data_clean$quarter <- quarter(data_clean$obs_ts, with_year = FALSE, fiscal_start = 1)
+data_clean$capacity <- data_clean$vessel_capacity
+data_clean$ecd_lon <- data_clean$longitude
+data_clean$ecd_lat <- data_clean$latitude
+
+data <- data_clean
+```
+
+
+# III. Set up species selected
+
+```{r}
+#| label: set-up-species-model
+
+# Define species identifiers and directory paths
+species <- "Silky_shark"  # Species code for file naming
+species_name <- "Silky shark"  # Full species name for reference
+dir_name <- paste0(tolower(species), "_", format(Sys.Date(), "%Y-%m-%d"))  # Directory name with species and date
+dir_path <- file.path( "results-review-with-vesselid-10years", dir_name)  # Local results directory path
+dir.create(dir_path, recursive = TRUE, showWarnings = FALSE)  # Create the directory if it doesn't exist
+
+# Prepare GAMM data: Filter and transform the cleaned dataset
+# Retain only sets with positive catch
+# Transform catch to log scale, convert vessel_id to factor, and create factors for quarter and year
+data_gamm <- data %>%
+  dplyr::filter(catch > 0,
+                !is.na(hours_since_sunrise)) %>%
+  dplyr::mutate(logcatch = log(catch),  # Log-transform catch for modeling
+                vessel_id = as.factor(vessel_id), 
+                quarter_fact = factor(quarter, levels = 1:4),  
+                year_fact = factor(year, levels = sort(unique(year))))  
+
+# Add species-specific variables: presence/absence and log-transformed abundance
+data_gamm$num_species <- data_gamm$Silky_shark > 0  # Binary indicator for species presence
+data_gamm$logspecies <- log(data_gamm$Silky_shark)  # Log-transformed species count
+
+# Create prediction grid data: Summarize effort by quarter and 1x1 degree grid cell (cwp11)
+# compute number of sets, average sets per year, and cumulative statistics
+# Convert to spatial features for centroid calculation
+data_gamm_for_grid <- data_gamm %>% 
+  as.data.frame() %>% 
+  group_by(quarter, cwp11) %>%  
+  summarize(nsets = sum(nombre_de_calees_pos),  
+            nsets_per_year = sum(nombre_de_calees_pos) / (diff(range(data$year)) + 1),  
+            .groups = "drop") %>% 
+  arrange(quarter, -nsets) %>%  
+  mutate(cum_nsets = cumsum(nsets), 
+         perc_nsets = cumsum(nsets) / sum(nsets), 
+         rnd_nsets_per_year = round(nsets_per_year)) %>% 
+  mutate(cwp11_poly = cwp_code_to_geom(cwp11, 11, FALSE)) %>%  # Convert grid code to polygon geometry 
+  st_as_sf() %>%
+  mutate(cwp11_centre = st_centroid(cwp11_poly)) %>%  # compute centroids of polygons
+  mutate(cwp11_lon = st_coordinates(cwp11_centre)[, 1],  # Extract longitude of centroids
+         cwp11_lat = st_coordinates(cwp11_centre)[, 2])  # Extract latitude of centroids
+
+# Expand the grid data by uncounting based on rounded average sets per year
+# This creates multiple rows per grid cell-quarter combination to represent effort
+data_gamm_for_grid <- uncount(data_gamm_for_grid, 
+                              data_gamm_for_grid$rnd_nsets_per_year)  
+
+# Build the prediction grid: Expand by year and add median values for covariates
+predict.grid <- data_gamm_for_grid %>% 
+  ungroup() %>%  
+  mutate(row_id = row_number()) %>%  
+  group_by(across(everything())) %>%  
+  reframe(year = sort(unique(data_gamm$year))) %>%  
+  mutate(ecd_lon = cwp11_lon,  
+         ecd_lat = cwp11_lat, 
+         hours_since_sunrise = median(data_gamm$hours_since_sunrise),  
+         capacity = median(data_gamm$capacity),  
+         quarter_fact = factor(quarter, levels = 1:4), 
+         year_fact = factor(year, sort(unique(year)))) 
+
+# Prepare observer data for GAMM: 
+data_obs_gamm <- data_gamm %>%
+  filter(!is.na(obs_set_id),  # Must have observer set ID
+         dist_ecd_obs_km < 20) %>%  
+  mutate(num_species = replace_na(num_species, 0),  # Replace NA with 0 for species count
+         species_pres = num_species > 0)  # Binary presence indicator
+
+# Extract unique combinations of cwp11 and quarter from the prediction grid
+keys <- predict.grid %>% 
+  distinct(cwp11, quarter) 
+
+# Filter observer data to match the prediction grid zones
+data_obs_gamm_zone <- data_gamm %>%
+  filter(!is.na(obs_set_id), 
+         dist_ecd_obs_km < 20) %>% 
+  semi_join(keys, by = c("cwp11", "quarter")) %>%  # Join to keep only matching grid-quarters
+  mutate(num_species = replace_na(num_species, 0),  
+         species_pres = num_species > 0)  
+
+# Determine the optimal k parameter 
+kcap <- length(unique(data_gamm$capacity)) - 1
+kcap <- ifelse(kcap > 10, 10, kcap)
+```
+
+
+# IV. Run gam models
+### 1. Run ECD gamm models
+```{r}
+#| label: ecd-gamm-model
+
+# ecd catch tuna
+set.seed(1) # Standardize random number generator at this point
+ecd.gm <- gamm(logcatch ~ te(ecd_lon, ecd_lat, by = quarter_fact, k = 7) + 
+                 s(year, by = quarter_fact, k = 10) + 
+                 s(capacity, k = kcap) + 
+                 s(hours_since_sunrise) + 
+                 quarter_fact,
+               data = data_gamm,
+               random=list(vessel_id=~1))
+
+pred.ecd.gm = pi_sims_gam(ecd.gm$gam,
+                          predict.grid,
+                          return.sims=TRUE,
+                          n=nsims)
+
+pred.ecd.gm$catch <- exp(pred.ecd.gm$sims)
+
+```
+
+### 2. Run Species gamm models
+```{r}
+#| label: gamm-model-quarter
+
+set.seed(1) # Standardize random number generator at this point
+obs.gm.pa = gamm(species_pres ~ 
+                   s(catch, k=5, bs = "ts") +
+                   te(ecd_lon, ecd_lat, k=6) +
+                   s(year, by = quarter_fact, k=6) +
+                   s(capacity, k=5) +
+                   s(hours_since_sunrise, k=5) +
+                   quarter_fact,
+                 data = data_obs_gamm,
+                 random=list(vessel_id=~1),
+                 family = "binomial",
+                 method = "REML",
+                 control = lmeControl(opt = "optim", 
+                                      msMaxIter = 200, 
+                                      niterEM = 50, 
+                                      msVerbose = TRUE))
+
+obs.gm.ab = gamm(logspecies ~                    
+                   s(catch, k=6, bs = "ts") +
+                   te(ecd_lon, ecd_lat,  k=7) +
+                   s(year, by = quarter_fact, k=7) +
+                   s(capacity, k=6) +
+                   s(hours_since_sunrise, k=6) +
+                   quarter_fact,
+                 data = data_obs_gamm %>% 
+                   filter(species_pres),
+                 random=list(vessel_id=~1))
+
+gam.check(obs.gm.pa$gam)
+gam.check(obs.gm.ab$gam)
+
+obs.delta = list(pres.abs = obs.gm.pa,
+                 abund = obs.gm.ab)
+
+class(obs.delta) = "delta"
+
+outfile <- file.path(dir_path, paste0(tolower(species), "obs-delta-gamm-model.RDS"))
+saveRDS(obs.delta, outfile)
+```
+
+
+### 3. Create prediction grids
+
+```{r}
+#| label: predict-grid
+#| eval: !expr'!(file.exists("predict.grid.obs.RDS"))'
+
+set.seed(1) # Standardize random number generator at this point
+cc = pred.ecd.gm$catch %>% 
+  as.data.frame() %>% 
+  setNames(paste0("sim",1:nsims))
+
+predict.grid.obs <- bind_cols(predict.grid,cc) %>%
+  pivot_longer(paste0("sim",1:nsims),
+               names_to="sim",
+               values_to="catch")
+
+grid_file <- file.path(dir_path, paste0(tolower(species), "-predict.grid.obs.RDS"))
+saveRDS(predict.grid.obs, grid_file)
+```
+
+```{r predict-catch, eval=!(file.exists("pred.obs.delta.RDS"))}
+### Predict bycatch catch
+# Do prediction in steps to avoid R bomb
+set.seed(1) # Standardize random number generator at this point
+nfor = 1e4
+
+pred.obs.gm.pa = foreach(i = seq(1,nrow(predict.grid.obs),
+                                 nfor),
+                         .combine=rbind) %do% {xx = i:(min(i-1+nfor,
+                                                           nrow(predict.grid.obs)))
+                         pi_sims_gam(obs.delta$pres.abs$gam,
+                                     predict.grid.obs[xx,],
+                                     return.sims=TRUE,n=1)$sims
+                         }
+
+pred.obs.gm.ab = foreach(i = seq(1,nrow(predict.grid.obs),
+                                 nfor),
+                         .combine=rbind) %do% {xx = i:(min(i-1+nfor,
+                                                           nrow(predict.grid.obs)))
+                         pi_sims_gam(obs.delta$abund$gam,
+                                     predict.grid.obs[xx,],
+                                     return.sims=TRUE,
+                                     n=1)$sims
+                         }
+
+pred.obs.delta = data.frame(pres.abs=pred.obs.gm.pa[,1],
+                            logabund=pred.obs.gm.ab[,1],
+                            abund.when.pres=exp(pred.obs.gm.ab[,1]),
+                            abund = pred.obs.gm.pa[,1] * exp(pred.obs.gm.ab[,1])
+                            ) %>%
+  bind_cols(predict.grid.obs) %>%
+  st_as_sf()
+
+out_file <- file.path(dir_path, paste0(tolower(species), "-pred.obs.delta.RDS"))
+saveRDS(pred.obs.delta, out_file)
+```
+
+### 4. Compute annual ts and nominal cpue
+
+```{r}
+#| label: compute-annual-ts-nominal-cpue
+
+# Annual ts
+annual.ts <- pred.obs.delta %>%
+  as.data.frame() %>%
+  group_by(year,sim) %>%
+  summarize(abund = sum(abund),
+            .groups="drop") %>%
+  group_by(year) %>%
+  summarize(Mean = mean(abund),
+            Median = quantile(abund,probs=0.5),
+            `2.5%` = quantile(abund,probs=0.025),
+            `97.5%` = quantile(abund,probs=0.975),
+            .groups="drop")
+
+annual.ts.long = annual.ts %>%
+  pivot_longer(cols=Mean:`97.5%`,
+               names_to="Statistic",
+               values_to="val") %>%
+  mutate(Statistic=factor(Statistic,
+                          levels=c("Mean","Median","2.5%","97.5%")))
+
+# Nominal CPUE
+nominal.cpue.ts = data_obs_gamm_zone %>% 
+  as.data.frame() %>%
+  group_by(year) %>%
+  summarize(Nominal = sum(Silky_shark) / sum(nombre_de_calees_pos))
+
+nominal.cpue.ts.long = nominal.cpue.ts %>%
+  pivot_longer(cols="Nominal",
+               names_to="Statistic",
+               values_to = "Nominal")
+
+grid.nsets = predict.grid %>%
+  as.data.frame() %>% 
+  group_by(year) %>%
+  summarize(nsets.grid = n())
+
+all.cpue.ts = annual.ts %>% 
+  merge(grid.nsets,by="year") %>%
+  ungroup() %>% 
+  mutate(across(Mean:`97.5%`,~.x/nsets.grid)) %>%
+  select(-nsets.grid) %>%
+  merge(nominal.cpue.ts,by="year")
+
+all.cpue.ts <- all.cpue.ts %>%
+  mutate(across(Mean:Nominal, as.numeric))
+
+all.cpue.ts.long = all.cpue.ts %>%
+  pivot_longer(cols=Mean:Nominal,
+               names_to="Statistic",
+               values_to="val") %>%
+  mutate(Statistic=factor(Statistic,
+                          levels=c("Mean","Median","2.5%","97.5%","Nominal")))
+
+```
+
+### 5. Predict on original data to confirm model works
+
+```{r}
+#| label: predict-catch-original-data
+#| include: false
+#| eval: !expr '!(file.exists("pred.obs.delta.original-data.RDS"))'
+
+pred2 = pi_sims_gam(ecd.gm$gam,
+                    data_obs_gamm_zone,
+                    return.sims=TRUE,
+                    n=nsims)
+pred2$catch = exp(pred2$sims)
+
+cc = pred2$catch %>% 
+  as.data.frame() %>% 
+  setNames(paste0("sim",1:nsims))
+
+pgd = data_obs_gamm_zone %>% select(-catch) %>% bind_cols(cc) %>%
+  pivot_longer(paste0("sim",1:nsims),names_to="sim",values_to="catch")
+
+# Do prediction in steps to avoid R bomb
+set.seed(1) # Standardize random number generator at this point
+nfor = 1e4
+
+pred.obs.gm.pa = foreach(i = seq(1,nrow(pgd),nfor),.combine=rbind) %do% {
+  xx = i:(min(i-1+nfor,nrow(pgd)))
+  pi_sims_gam(obs.delta$pres.abs$gam,
+              pgd[xx,],
+              return.sims=TRUE,n=1)$sims
+}
+pred.obs.gm.ab = foreach(i = seq(1,nrow(pgd),nfor),.combine=rbind) %do% {
+  xx = i:(min(i-1+nfor,nrow(pgd)))
+  pi_sims_gam(obs.delta$abund$gam,pgd[xx,],
+              return.sims=TRUE,n=1)$sims
+}
+
+pred.obs.delta.orig.data = data.frame(pres.abs=pred.obs.gm.pa[,1],
+                                      logabund=pred.obs.gm.ab[,1],
+                                      abund.when.pres=exp(pred.obs.gm.ab[,1]),
+                                      abund = pred.obs.gm.pa[,1] * exp(pred.obs.gm.ab[,1])
+  ) %>%
+  bind_cols(pgd) %>% st_as_sf()
+
+out_file <- file.path(dir_path, paste0(tolower(species), "-pred.obs.delta.original-data.RDS"))
+saveRDS(pred.obs.delta.orig.data, out_file)
+gc()
+```
+
+```{r}
+#| label: compute-annual-ts-original-data
+
+ns =  data_obs_gamm %>%
+  as.data.frame() %>%
+  group_by(year) %>%
+  summarize(nsets.grid = n())
+
+cpue.ts.orig.data = pred.obs.delta.orig.data %>% 
+  as.data.frame() %>%
+  group_by(year,sim) %>%
+  summarize(abund = sum(abund),.groups="drop") %>%
+  group_by(year) %>%
+  summarize(Mean = mean(abund),
+            Median = quantile(abund,probs=0.5),
+            `2.5%` = quantile(abund,probs=0.025),
+            `97.5%` = quantile(abund,probs=0.975),
+            .groups="drop") %>%
+  merge(ns,by="year") %>%
+  ungroup() %>% mutate(across(Mean:`97.5%`,~.x/nsets.grid)) %>%
+  select(-nsets.grid) %>%
+  merge(nominal.cpue.ts,by="year")
+
+cpue.ts.orig.data.long = cpue.ts.orig.data %>%
+  pivot_longer(cols=Mean:Nominal,
+               names_to="Statistic",
+               values_to="val") %>%
+  mutate(Statistic=factor(Statistic,levels=c("Mean",
+                                             "Median","2.5%","97.5%","Nominal")))
+
+```
+
+# V. Results
+
+### 1. GAMM for presence-absence of silky shark
+
+```{r}
+#| label: figobsparesid
+
+# Create filename
+filename <- paste0("plot-", tolower(species), "-pa-gamm-lme.png")
+# Full path
+file_path <- file.path(dir_path, filename)
+# Open PNG device
+png(file_path, width = 800, height = 600)
+# Create the plot
+plot(obs.delta$pres.abs$lme)
+# Close the device (saves the file)
+dev.off()
+
+```
+
+```{r}
+#| label: figobspaqq
+
+# Create filename
+filename <- paste0("plot-", tolower(species), "-pa-gamm-qqplot.png")
+# Full path
+file_path <- file.path(dir_path, filename)
+# Open PNG device
+png(file_path, width = 800, height = 600)
+# Create the plot
+xx=mgcv::qq.gam(obs.delta$pres.abs$gam)
+abline(a=0,b=1,col="red")
+# Close the device (saves the file)
+dev.off()
+
+```
+
+### 2. GAMM for log-abundance when present of silky shark
+
+```{r}
+#| label: figobsabresid
+
+# Create filename
+filename <- paste0("plot-", tolower(species), "-ab-gamm-lme.png")
+# Full path
+file_path <- file.path(dir_path, filename)
+# Open PNG device
+png(file_path, width = 800, height = 600)
+# Create the plot
+plot(obs.delta$abund$lme)
+# Close the device (saves the file)
+dev.off()
+```
+
+
+```{r}
+#| label: figobsabqq
+
+# Create filename
+filename <- paste0("plot-", tolower(species), "-ab-gamm-qqplot.png")
+# Full path
+file_path <- file.path(dir_path, filename)
+# Open PNG device
+png(file_path, width = 800, height = 600)
+# Create the plot
+xx=mgcv::qq.gam(obs.delta$abund$gam)
+abline(a=0,b=1,col="red")
+# Close the device (saves the file)
+dev.off()
+```
+
+### 3. Figures of models and residuals 
+#### 3.a Models
+```{r}
+#| label: models-figs
+
+wid_orig_data <- cpue.ts.orig.data.long %>%
+  tidyr::pivot_wider(names_from = Statistic,
+    values_from = val)
+
+# Create the plot
+p_left <- ggplot(wid_orig_data, aes(x = year)) +
+  geom_ribbon(aes(ymin = `2.5%`, ymax = `97.5%`), fill = "lightgray", alpha = 0.4) +
+  geom_line(aes(y = Median, color = "Median"), linewidth = 1) +
+  geom_line(aes(y = Nominal, color = "Nominal"), linewidth = 1) +
+  scale_color_manual(name = "Statistic", values = c("Median" = "black", "Nominal" = "blue")) +
+  theme_bw() +
+  xlab("Year") +
+  ylab(paste(species_name, "abundance index (indiv./set)")) +
+  scale_x_continuous(breaks = unique(wid_orig_data$year)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 20),  # Increased from 16
+        axis.text.y = element_text(size = 20),  # Increased from 16
+        axis.title = element_text(size = 22),  # Increased from 18
+        legend.text = element_text(size = 20),  # Increased from 16
+        legend.title = element_text(size = 22),  # Increased from 18
+        legend.position = "none")
+
+
+wide <- all.cpue.ts.long %>%
+  tidyr::pivot_wider(names_from = Statistic,
+                     values_from = val)
+# Create the plot
+# green : #90be6d
+# yellow : #f9c74f
+# red : #c1121f
+p_right <- ggplot(wide, aes(x = year)) +
+  geom_ribbon(aes(ymin = `2.5%`, ymax = `97.5%`), fill = "#90be6d", alpha = 0.4) +
+  geom_line(aes(y = Median, color = "Median"), linewidth = 1) +
+  geom_line(aes(y = Nominal, color = "Nominal"), linewidth = 1) +
+  scale_color_manual(name = "Statistic", values = c("Median" = "black", "Nominal" = "blue")) +
+  theme_bw() +
+  xlab("Year") +
+  ylab("") +
+  scale_x_continuous(breaks = unique(wide$year)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 20),  # Increased
+        axis.text.y = element_text(size = 20),  # Increased
+        axis.title = element_text(size = 22),  # Increased
+        legend.text = element_text(size = 20),  # Increased
+        legend.title = element_text(size = 22))  # Increased
+
+filename <- paste0("plot-", tolower(species), "-combined.png")
+file_path <- file.path(dir_path, filename)
+png(file_path, width = 1600, height = 700)
+grid.arrange(p_left, p_right, ncol = 2)
+dev.off()
+
+```
+
+#### 3.b % slope 
+```{r}
+#| label: percentage_slope
+
+# Simple linear regression
+fit <- lm(Mean ~ year, data = all.cpue.ts)
+
+summary(fit)
+
+slope <- coefficients(fit) / mean(all.cpue.ts$Mean)
+
+ci <- confint(fit, "year", level = 0.95)
+
+ci_percent <- ci / mean(all.cpue.ts$Mean)
+
+ci_percent
+#slope > 0 → upward trend.
+#slope < 0 → downward trend.
+#p-value > 0.05 → no statistically significant trend (stability).
+```
+
+#### 3.c Relative error (%)
+```{r}
+#| label: relative_error 
+
+pred.orig <- readRDS(file.path(dir_path,
+                               paste0(tolower(species), "-pred.obs.delta.original-data.RDS")))
+
+residual_data <- pred.orig %>%
+  as.data.frame() %>%
+  group_by(obs_set_id, year, quarter, ecd_lon, ecd_lat) %>%
+  summarise(abund = mean(abund),
+            .groups = "drop") %>%
+  left_join(data_obs_gamm %>%
+              as.data.frame() %>%
+              select(obs_set_id, year, quarter, ecd_lon, ecd_lat, num_species),
+            by = "obs_set_id") %>%
+  mutate(residual = abund - num_species,
+         cell_5 = paste0(floor(ecd_lon.y/5)*5, "_", floor(ecd_lat.y/5)*5))
+
+# By year
+p_year <- ggplot(residual_data, aes(x = factor(year.x), y = residual)) +
+  geom_boxplot() +
+  theme_bw() +
+  labs(title = "Residuals by Year", x = "Year", y = "Residuals") +
+  theme(axis.text.x = element_text(size = 20),  
+        axis.text.y = element_text(size = 20),  
+        axis.title = element_text(size = 22),  
+        plot.title = element_text(size = 24))  
+
+p_quarter <- ggplot(residual_data, aes(x = factor(quarter.x), y = residual)) +
+  geom_boxplot() +
+  theme_bw() +
+  theme(axis.title.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank()) +
+  labs(title = "Residuals by Quarter", x = "Quarter", y = "Residuals") +
+  theme(axis.text.x = element_text(size = 20),  
+        axis.title.x = element_text(size = 22),  
+        plot.title = element_text(size = 24)) 
+
+p_cell <- ggplot(residual_data, aes(x = cell_5, y = residual)) +
+  geom_boxplot() +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 18),  
+        axis.title.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank()) +
+  labs(title = "Residuals by 5×5° Cell", x = "5×5° Cell", y = "Residuals") +
+  theme(axis.title.x = element_text(size = 22),  
+        plot.title = element_text(size = 24))  
+
+filename <- paste0("plot-", tolower(species), "-residual-combined.png")
+file_path <- file.path(dir_path, filename)
+png(file_path, width = 1600, height = 700)
+grid.arrange(p_year, p_quarter, p_cell, ncol = 3)
+dev.off()
+
+plot_model <- grid.arrange(p_left, p_right, ncol = 2)
+plot_residual <- grid.arrange(p_year, p_quarter, p_cell, ncol = 3)
+
+filename <- paste0("plot-", tolower(species), "-final.png")
+file_path <- file.path(dir_path, filename)
+png(file_path, width = 2000, height = 1400)
+grid.arrange(plot_model, plot_residual, ncol = 1)
+dev.off()
+```
+
+#### 3.d Moran statistic
+```{r}
+library(spdep)
+
+res_pa <- residuals(obs.delta$pres.abs$gam, type = "pearson")
+res_ab <- residuals(obs.delta$abund$gam, type = "pearson")
+
+#presence - absence
+coords <- data_obs_gamm[, c("ecd_lon", "ecd_lat")]
+# voisins k plus proches (ex: k = 5)
+knn <- knearneigh(coords, k = 5)
+nb <- knn2nb(knn)
+# matrice de poids spatiaux
+listw <- nb2listw(nb, style = "W")
+moran_test_pa <- moran.test(res_pa, listw)
+
+#abondance
+data_ab <- data_obs_gamm %>% filter(species_pres)
+coords_ab <- data_ab[, c("ecd_lon", "ecd_lat")]
+knn_ab <- knearneigh(coords_ab, k = 5)
+nb_ab <- knn2nb(knn_ab)
+listw_ab <- nb2listw(nb_ab, style = "W")
+moran_test_ab <- moran.test(res_ab, listw_ab)
+
+#extraire
+moran_pa_I <- moran_test_pa$estimate[1]
+moran_pa_p <- moran_test_pa$p.value
+moran_ab_I <- moran_test_ab$estimate[1]
+moran_ab_p <- moran_test_ab$p.value
+```
+
+#### 3.e Save excel file - MAE and slope
+```{r}
+#| label: mae-and-slope
+
+fit <- lm(Mean ~ year, data = all.cpue.ts)
+slope <- coefficients(fit) / mean(all.cpue.ts$Mean)
+MAE <- mean(abs(residual_data$residual))
+ci <- confint(fit, "year", level = 0.95)
+ci_percent <- ci / mean(all.cpue.ts$Mean)
+
+results_df <- data.frame(species_name = species_name,
+  "slope (%)" = slope[2]*100,
+  "CI 2.5% (%)" = ci_percent[1] * 100,
+  "CI 97.5% (%)" = ci_percent[2] * 100,
+  Moran_I_PA = round(moran_pa_I, 4),
+  p_value_PA = signif(moran_pa_p, 3),
+  Moran_I_AB = round(moran_ab_I, 4),
+  p_value_AB = signif(moran_ab_p, 3)
+  MAE = MAE)
+
+filename <- paste0("table-", tolower(species), ".xlsx")
+file_path <- file.path(dir_path, filename)
+
+write.xlsx(results_df, file = file_path)
+```
+
+# VI. Standardization
+
+Let's repeat the same study, but this time with a fixed catch value: the average predicted tuna catch.
+
+### 1. Predict grids
+```{r}
+#| label: std_predict_grids
+
+set.seed(1) # Standardize random number generator at this point
+mean_catch <- mean(pred.ecd.gm$catch)
+# Create a matrix with the same dimensions as pred.ecd.gm$catch, filled with mean_catch
+catch_use <- matrix(mean_catch, nrow = nrow(predict.grid), ncol = nsims)
+
+cc <- as.data.frame(catch_use) %>%
+  setNames(paste0("sim", 1:nsims))
+
+predict.grid.obs_standardize <- bind_cols(predict.grid, cc) %>%
+  pivot_longer(paste0("sim", 1:nsims),
+               names_to = "sim",
+               values_to = "catch")
+
+grid_file <- file.path(dir_path, paste0(tolower(species), "-predict.grid.obs_standardize.RDS"))
+saveRDS(predict.grid.obs_standardize, grid_file)
+
+# Do prediction in steps to avoid R bomb
+set.seed(1) # Standardize random number generator at this point
+nfor = 1e4
+
+pred.obs.gm.pa_standardize = foreach(i = seq(1,nrow(predict.grid.obs_standardize),
+                                 nfor),
+                         .combine=rbind) %do% {xx = i:(min(i-1+nfor,
+                                                           nrow(predict.grid.obs_standardize)))
+                         pi_sims_gam(obs.delta$pres.abs$gam,
+                                     predict.grid.obs_standardize[xx,],
+                                     return.sims=TRUE,n=1)$sims
+                         }
+
+pred.obs.gm.ab_standardize = foreach(i = seq(1,nrow(predict.grid.obs_standardize),
+                                 nfor),
+                         .combine=rbind) %do% {xx = i:(min(i-1+nfor,
+                                                           nrow(predict.grid.obs_standardize)))
+                         pi_sims_gam(obs.delta$abund$gam,
+                                     predict.grid.obs_standardize[xx,],
+                                     return.sims=TRUE,
+                                     n=1)$sims
+                         }
+
+pred.obs.delta_standardize = data.frame(pres.abs=pred.obs.gm.pa_standardize[,1],
+                            logabund=pred.obs.gm.ab_standardize[,1],
+                            abund.when.pres=exp(pred.obs.gm.ab_standardize[,1]),
+                            abund = pred.obs.gm.pa_standardize[,1] * exp(pred.obs.gm.ab_standardize[,1])
+                            ) %>%
+  bind_cols(predict.grid.obs_standardize) %>%
+  st_as_sf()
+
+out_file <- file.path(dir_path, paste0(tolower(species), "-pred.obs.delta_standardize.RDS"))
+saveRDS(pred.obs.delta_standardize, out_file)
+```
+
+### 2. Compute Annual ts table
+
+```{r}
+#| label: std-compute-annual-ts
+
+annual.ts_standardize <- pred.obs.delta_standardize %>%
+  as.data.frame() %>%
+  group_by(year,sim) %>%
+  summarize(abund = sum(abund),
+            .groups="drop") %>%
+  group_by(year) %>%
+  summarize(Mean = mean(abund),
+            Median = quantile(abund,probs=0.5),
+            `2.5%` = quantile(abund,probs=0.025),
+            `97.5%` = quantile(abund,probs=0.975),
+            .groups="drop")
+
+annual.ts.long_standardize = annual.ts_standardize %>%
+  pivot_longer(cols=Mean:`97.5%`,
+               names_to="Statistic",
+               values_to="val") %>%
+  mutate(Statistic=factor(Statistic,
+                          levels=c("Mean","Median","2.5%","97.5%")))
+
+all.cpue.ts_standardize = annual.ts_standardize %>% 
+  merge(grid.nsets,by="year") %>%
+  ungroup() %>% 
+  mutate(across(Mean:`97.5%`,~.x/nsets.grid)) %>%
+  select(-nsets.grid) %>%
+  merge(nominal.cpue.ts,by="year")
+
+all.cpue.ts_standardize <- all.cpue.ts_standardize %>%
+  mutate(across(Mean:Nominal, as.numeric))
+
+all.cpue.ts.long_standardize = all.cpue.ts_standardize %>%
+  pivot_longer(cols=Mean:Nominal,
+               names_to="Statistic",
+               values_to="val") %>%
+  mutate(Statistic=factor(Statistic,
+                          levels=c("Mean","Median","2.5%","97.5%","Nominal")))
+```
+
+
+### 3. Predict on original data to confirm model works
+
+```{r}
+#| label: std-predict-catch-original-data
+#| include: false
+#| eval: !expr '!(file.exists("pred.obs.delta.original-data.RDS"))'
+
+
+pred2 = pi_sims_gam(ecd.gm$gam,
+                    data_obs_gamm_zone,
+                    return.sims=TRUE,
+                    n=nsims)
+pred2$catch = exp(pred2$sims)
+
+mean_catch <- mean(pred2$catch)
+
+catch_use <- matrix(mean_catch, nrow = nrow(data_obs_gamm_zone), ncol = nsims)
+
+cc <- as.data.frame(catch_use) %>%
+  setNames(paste0("sim", 1:nsims))
+
+pgd = data_obs_gamm_zone %>% 
+  select(-catch) %>% 
+  bind_cols(cc) %>%
+  pivot_longer(paste0("sim",1:nsims),
+               names_to="sim",values_to="catch")
+
+# Do prediction in steps to avoid R bomb
+nfor = 1e4
+set.seed(1) # Standardize random number generator at this point
+
+pred.obs.gm.pa_standardize = foreach(i = seq(1,nrow(pgd),nfor),.combine=rbind) %do% {
+  xx = i:(min(i-1+nfor,nrow(pgd)))
+  pi_sims_gam(obs.delta$pres.abs$gam,
+              pgd[xx,],
+              return.sims=TRUE,n=1)$sims
+}
+
+pred.obs.gm.ab_standardize = foreach(i = seq(1,nrow(pgd),nfor),.combine=rbind) %do% {
+  xx = i:(min(i-1+nfor,nrow(pgd)))
+  pi_sims_gam(obs.delta$abund$gam,pgd[xx,],
+              return.sims=TRUE,n=1)$sims
+}
+
+pred.obs.delta.orig.data_standardize = data.frame(pres.abs=pred.obs.gm.pa_standardize[,1],
+                                      logabund=pred.obs.gm.ab_standardize[,1],
+                                      abund.when.pres=exp(pred.obs.gm.ab_standardize[,1]),
+                                      abund = pred.obs.gm.pa_standardize[,1] * exp(pred.obs.gm.ab_standardize[,1])
+  ) %>%
+  bind_cols(pgd) %>% st_as_sf()
+
+out_file <- file.path(dir_path, paste0(tolower(species), "-pred.obs.delta.original-data_standardize.RDS"))
+saveRDS(pred.obs.delta.orig.data_standardize, out_file)
+gc()
+```
+
+### 4. Figures of models and residuals 
+#### 4.a Models
+
+```{r}
+#| label: std-compute-ts-original-data
+
+cpue.ts.orig.data_standardize = pred.obs.delta.orig.data_standardize %>% 
+  as.data.frame() %>%
+  group_by(year,sim) %>%
+  summarize(abund = sum(abund),.groups="drop") %>%
+  group_by(year) %>%
+  summarize(Mean = mean(abund),
+            Median = quantile(abund,probs=0.5),
+            `2.5%` = quantile(abund,probs=0.025),
+            `97.5%` = quantile(abund,probs=0.975),
+            .groups="drop") %>%
+  merge(ns,by="year") %>%
+  ungroup() %>% mutate(across(Mean:`97.5%`,~.x/nsets.grid)) %>%
+  select(-nsets.grid) %>%
+  merge(nominal.cpue.ts,by="year")
+
+cpue.ts.orig.data.long_standardize = cpue.ts.orig.data_standardize %>%
+  pivot_longer(cols=Mean:Nominal,
+               names_to="Statistic",
+               values_to="val") %>%
+  mutate(Statistic=factor(Statistic,levels=c("Mean",
+                                             "Median","2.5%","97.5%","Nominal")))
+
+wid_orig_data <- cpue.ts.orig.data.long_standardize %>%
+  tidyr::pivot_wider(names_from = Statistic,
+    values_from = val)
+
+# Create the plot
+p_left <- ggplot(wid_orig_data, aes(x = year)) +
+  geom_ribbon(aes(ymin = `2.5%`, ymax = `97.5%`), fill = "lightgray", alpha = 0.4) +
+  geom_line(aes(y = Median, color = "Median"), linewidth = 1) +
+  geom_line(aes(y = Nominal, color = "Nominal"), linewidth = 1) +
+  scale_color_manual(name = "Statistic", values = c("Median" = "black", "Nominal" = "blue")) +
+  theme_bw() +
+  xlab("Year") +
+  ylab(paste(species_name, "abundance index (indiv./set)")) +
+  scale_x_continuous(breaks = unique(wid_orig_data$year)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 20),  # Increased from 16
+        axis.text.y = element_text(size = 20),  # Increased from 16
+        axis.title = element_text(size = 22),  # Increased from 18
+        legend.text = element_text(size = 20),  # Increased from 16
+        legend.title = element_text(size = 22),  # Increased from 18
+        legend.position = "none")
+
+
+wide <- all.cpue.ts.long_standardize %>%
+  tidyr::pivot_wider(names_from = Statistic,
+                     values_from = val)
+# Create the plot
+p_right <- ggplot(wide, aes(x = year)) +
+  geom_ribbon(aes(ymin = `2.5%`, ymax = `97.5%`), fill = "lightgray", alpha = 0.4) +
+  geom_line(aes(y = Median, color = "Median"), linewidth = 1) +
+  geom_line(aes(y = Nominal, color = "Nominal"), linewidth = 1) +
+  scale_color_manual(name = "Statistic", values = c("Median" = "black", "Nominal" = "blue")) +
+  theme_bw() +
+  xlab("Year") +
+  ylab("") +
+  scale_x_continuous(breaks = unique(wide$year)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 20),  # Increased
+        axis.text.y = element_text(size = 20),  # Increased
+        axis.title = element_text(size = 22),  # Increased
+        legend.text = element_text(size = 20),  # Increased
+        legend.title = element_text(size = 22))  # Increased
+
+
+filename <- paste0("plot-", tolower(species), "-combined_standardize.png")
+file_path <- file.path(dir_path, filename)
+png(file_path, width = 1600, height = 700)
+grid.arrange(p_left, p_right, ncol = 2)
+dev.off()
+
+```
+
+#### 4.b % slope 
+```{r}
+#| label: std_slope
+
+fit <- lm(Mean ~ year, data = all.cpue.ts_standardize)
+summary(fit)
+slope <- coefficients(fit) / mean(all.cpue.ts_standardize$Mean)
+```
+
+#### 4.c Relative error (%)
+```{r}
+#| label: std-relative-error
+
+pred.orig <- readRDS(file.path(dir_path,
+                               paste0(tolower(species), "-pred.obs.delta.original-data_standardize.RDS")))
+
+residual_data_standardize <- pred.orig %>%
+  as.data.frame() %>%
+  group_by(obs_set_id, year, quarter, ecd_lon, ecd_lat) %>%
+  summarise(abund = mean(abund),
+            .groups = "drop") %>%
+  left_join(data_obs_gamm %>%
+              as.data.frame() %>%
+              select(obs_set_id, year, quarter, ecd_lon, ecd_lat, num_species),
+            by = "obs_set_id") %>%
+  mutate(residual = abund - num_species,
+         cell_5 = paste0(floor(ecd_lon.y/5)*5, "_", floor(ecd_lat.y/5)*5))
+
+# By year
+p_year <- ggplot(residual_data_standardize, aes(x = factor(year.x), y = residual)) +
+  geom_boxplot() +
+  theme_bw() +
+  labs(title = "Residuals by Year", x = "Year", y = "Residuals") +
+  theme(axis.text.x = element_text(size = 20),  # Increased
+        axis.text.y = element_text(size = 20),  # Increased
+        axis.title = element_text(size = 22),  # Increased
+        plot.title = element_text(size = 24))  # Increased
+
+p_quarter <- ggplot(residual_data_standardize, aes(x = factor(quarter.x), y = residual)) +
+  geom_boxplot() +
+  theme_bw() +
+  theme(axis.title.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank()) +
+  labs(title = "Residuals by Quarter", x = "Quarter", y = "Residuals") +
+  theme(axis.text.x = element_text(size = 20),  # Increased
+        axis.title.x = element_text(size = 22),  # Increased
+        plot.title = element_text(size = 24))  # Increased
+
+p_cell <- ggplot(residual_data_standardize, aes(x = cell_5, y = residual)) +
+  geom_boxplot() +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 18),  # Increased (slightly less for readability)
+        axis.title.y = element_blank(),
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank()) +
+  labs(title = "Residuals by 5×5° Cell", x = "5×5° Cell", y = "Residuals") +
+  theme(axis.title.x = element_text(size = 22),  # Increased
+        plot.title = element_text(size = 24))  # Increased
+
+filename <- paste0("plot-", tolower(species), "-residual-combined_standardize.png")
+file_path <- file.path(dir_path, filename)
+png(file_path, width = 1600, height = 700)
+grid.arrange(p_year, p_quarter, p_cell, ncol = 3)
+dev.off()
+
+plot_model <- grid.arrange(p_left, p_right, ncol = 2)
+plot_residual <- grid.arrange(p_year, p_quarter, p_cell, ncol = 3)
+
+filename <- paste0("plot-", tolower(species), "-final_standardize.png")
+file_path <- file.path(dir_path, filename)
+png(file_path, width = 2000, height = 1400)
+grid.arrange(plot_model, plot_residual, ncol = 1)
+dev.off()
+```
+
+#### 4.d Save excel file - MAE and slope
+```{r}
+#| label: std-mae-and-slope
+
+fit_standardize <- lm(Mean ~ year, data = annual.ts_standardize)
+
+# Pente relative (en %)
+slope_standardize <- coefficients(fit_standardize) / mean(annual.ts_standardize$Mean)
+
+ci_standardize <- confint(fit_standardize, "year", level = 0.95)
+ci_percent_standardize <- ci_standardize / mean(annual.ts_standardize$Mean)
+
+
+MAE_standardize <- mean(abs(residual_data_standardize$residual))
+
+results_df <- data.frame(species_name = species_name,
+  "slope (%)" = slope_standardize[2]*100,
+  "CI 2.5% (%)" = ci_percent_standardize[1] * 100,
+  "CI 97.5% (%)" = ci_percent_standardize[2] * 100,
+  MAE = MAE_standardize)
+
+filename <- paste0("table-", tolower(species), "_standardize.xlsx")
+file_path <- file.path(dir_path, filename)
+
+write.xlsx(results_df, file = file_path)
+```
+
+# VII. Summary results
+```{r}
+#| label: summary-results
+
+
+data_obs_gamm %>%
+  as.data.frame() %>%
+  summarize(Median_Individuals = median(Silky_shark),
+    Min_Individuals = min(Silky_shark),
+    Max_Individuals = max(Silky_shark),
+    .groups = "drop")
+
+residual_data %>%
+  summarize(Median_Residual = median(residual),
+    Min_Residual = min(residual),
+    Max_Residual = max(residual))
+
+residual_data_standardize %>%
+  summarize(Median_Residual = median(residual),
+    Min_Residual = min(residual),
+    Max_Residual = max(residual))
+
+MAE <- mean(abs(residual_data$residual))
+MAE
+
+MAE_standardize <- mean(abs(residual_data_standardize$residual))
+MAE_standardize
+
+summary(obs.gm.pa$gam)
+summary(obs.gm.ab$gam)
+
+# Results df
+
+res_stats <- residual_data %>%
+  summarize(Median_Residual = median(residual),
+    Min_Residual = min(residual),
+    Max_Residual = max(residual))
+
+results_df <- data.frame(species_name = species_name,
+  "slope (%)" = slope[2]*100,
+  "CI 2.5% (%)" = ci_percent[1] * 100,
+  "CI 97.5% (%)" = ci_percent[2] * 100,
+  Moran_I_PA = round(moran_pa_I, 4),
+  p_value_PA = signif(moran_pa_p, 3),
+  Moran_I_AB = round(moran_ab_I, 4),
+  p_value_AB = signif(moran_ab_p, 3),
+  MAE = MAE,
+  Median_Residual = res_stats$Median_Residual,
+  Min_Residual = res_stats$Min_Residual,
+  Max_Residual = res_stats$Max_Residual)
+
+filename <- paste0("table-", tolower(species), ".xlsx")
+file_path <- file.path(dir_path, filename)
+
+write.xlsx(results_df, file = file_path)
+
+# Results df standardize
+
+res_stats_standardize <- residual_data_standardize %>%
+  summarize(Median_Residual = median(residual),
+    Min_Residual = min(residual),
+    Max_Residual = max(residual))
+
+results_df <- data.frame(species_name = species_name,
+  "slope (%)" = slope_standardize[2]*100,
+  "CI 2.5% (%)" = ci_percent_standardize[1] * 100,
+  "CI 97.5% (%)" = ci_percent_standardize[2] * 100,
+  MAE = MAE_standardize,
+  Median_Residual = res_stats_standardize$Median_Residual,
+  Min_Residual = res_stats_standardize$Min_Residual,
+  Max_Residual = res_stats_standardize$Max_Residual)
+
+filename <- paste0("table-", tolower(species), "_standardize.xlsx")
+file_path <- file.path(dir_path, filename)
+
+write.xlsx(results_df, file = file_path)
+
+```
+
+# VIII. Other results
+#### 1. Percentage slope
+```{r}
+#| label: fig-percentage-slope
+
+df_slope <- tribble(
+  ~species, ~slope_pct,
+  "Billfishes", "-0,65",
+  "Leatherjacket filefish", "-11,55",
+  "Rough triggerfish", "-0,43",
+  "Dolphinfishes", "-9,71",
+  "Tripletail", "-10,98",
+  "Rainbow runner", "0,98",
+  "Blue runner", "-4,50",
+  "Grey triggerfish", "-4,43",
+  "Cottonmouth jack", "-41,60",
+  "Wahoo", "-3,47",
+  "Longfin Yellowtail", "8,67",
+  "Devil rays", "3,44",
+  "Silky shark", "7",
+  "Scalloped hammerhead", "-11,39",
+  "Smooth hammerhead", "-5,11",
+  "Olive ridley turtle", "4,81"
+) %>%
+  mutate(
+    slope_pct = as.numeric(str_replace(slope_pct, ",", ".")),
+    category = case_when(
+      slope_pct > 2  ~ "Increasing",
+      slope_pct < -2 ~ "Declining",
+      TRUE           ~ "Stable"
+    )
+  )
+
+df_slope %>%
+  ggplot(aes(x = reorder(species, slope_pct),
+             y = slope_pct,
+             fill = category)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c(
+    "Declining"  = "#ff751f",
+    "Stable"     = "#d4b24c",
+    "Increasing" = "#6a955a"
+  )) +
+  theme_bw() +
+  xlab("Species") +
+  ylab("Slope (% of the mean)") +
+  theme(
+    axis.text.y = element_text(size = 12),
+    axis.text.x = element_text(size = 12),
+    axis.title  = element_text(size = 14),
+    legend.position = "none"
+  )
+
+
+```
+
+#### 2. Fishing sets by year
+```{r}
+#| label: table-fishing-sets
+
+total_sets_by_year <- data %>%
+  group_by(year) %>%
+  summarize(total_sets = n(), .groups = "drop")
+
+```
+
+#### 3. Map of fishing effort
+```{r}
+#| label: fig-fishing-effort
+
+ggplot2::ggplot() +
+  ggplot2::theme(legend.text = ggplot2::element_text(size = 10),
+                 panel.background = ggplot2::element_rect(fill = "white"),
+                 panel.border = ggplot2::element_rect(
+                   color = "black",
+                   fill = NA,
+                   linewidth = 0.3),
+                 legend.position = c(0.13, 0.12)) +
+  ggplot2::geom_sf(data = world_boundaries) +
+  ggplot2::geom_point(data = obs_clean,
+                      aes(x = lon,
+                          y = lat,
+                          color = factor(code_assoc_groupe == 1)),
+                      size = 1,
+                      shape = 16,
+                      alpha = 0.8) +
+  ggplot2::scale_color_manual(values = c(
+    "TRUE" = "#219ebc",
+    "FALSE" = "grey70"),
+    labels = c("TRUE" = "dFADs",
+               "FALSE" = "Free-school")) +
+  ggspatial::coord_sf(xlim = ocean_xlim,
+                      ylim = ocean_ylim) +
+  ggplot2::geom_hline(yintercept = ocean_yintercept,
+                      linetype = "dashed",
+                      color = "darkgrey",
+                      linewidth = 0.2) +
+  ggplot2::geom_vline(xintercept = ocean_xintercept,
+                      linetype = "dashed",
+                      color = "darkgrey",
+                      linewidth = 0.2) +
+  ggplot2::labs(color = "Type",
+                caption = "",
+                x = "",
+                y = "")
+
+```
+
